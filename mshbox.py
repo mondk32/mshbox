@@ -15,6 +15,8 @@ Lines marked `# VERIFY:` are things not yet confirmed beyond the one tested mach
 """
 import argparse
 import atexit
+import collections
+import fnmatch
 import json
 import ntpath
 import os
@@ -27,7 +29,8 @@ import threading
 import time
 import types
 
-__version__ = "0.1.0a2"
+__version__ = "0.1.0a3"
+API_VERSION = 2   # hosts (mshcode) can check this: 2 = launch(reuse=, ro_optional=), p.tampered, p.warnings, suggest_ro(), close_all()
 EXIT_TIMEOUT, EXIT_SETUP, EXIT_INTERRUPT = 124, 125, 130
 
 # --- access masks (winnt.h). Deliberately NO WRITE_DAC, WRITE_OWNER or FILE_DELETE_CHILD. ---
@@ -39,11 +42,19 @@ INTERNET_CLIENT_SID = "S-1-15-3-1"   # VERIFY: well-known capability SID for int
 # Secrets we refuse to grant (relative to the user profile). A grant on the path itself, on anything
 # inside it, or on any ANCESTOR (which would inherit down into it) is refused. AppContainer ignores
 # DENY ACEs, so "never grant" is the only protection available.
-SECRET_REL = (".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker", ".config", ".mshlite",
-              ".git-credentials", ".netrc", ".npmrc", r"AppData\Roaming\Mozilla",
-              r"AppData\Roaming\Microsoft\Credentials", r"AppData\Roaming\Microsoft\Protect",
-              r"AppData\Local\Google\Chrome", r"AppData\Local\Microsoft\Edge",
-              r"AppData\Local\BraveSoftware", r"AppData\Local\Mozilla")
+SECRET_REL = (".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker", ".config", ".mshlite", ".mshcode",
+              ".git-credentials", ".gitconfig", ".netrc", ".npmrc", ".pypirc", ".gem\\credentials",
+              ".cargo\\credentials", ".cargo\\credentials.toml", ".terraform.d", ".oci", ".gcloud", ".kaggle",
+              ".claude", ".codex", ".gemini", ".openai", ".anthropic", ".huggingface", ".ollama\\id_ed25519",
+              ".bash_history", ".python_history", ".psql_history", ".node_repl_history",
+              r"AppData\Roaming\Mozilla", r"AppData\Roaming\Microsoft\Credentials",
+              r"AppData\Roaming\Microsoft\Protect", r"AppData\Roaming\Microsoft\Vault",
+              r"AppData\Roaming\gcloud", r"AppData\Roaming\Code", r"AppData\Roaming\Cursor",
+              r"AppData\Roaming\Slack", r"AppData\Roaming\discord", r"AppData\Roaming\Signal",
+              r"AppData\Roaming\Microsoft\Teams", r"AppData\Local\Microsoft\Credentials",
+              r"AppData\Local\Microsoft\Vault", r"AppData\Local\Google\Chrome", r"AppData\Local\Microsoft\Edge",
+              r"AppData\Local\BraveSoftware", r"AppData\Local\Mozilla", r"AppData\Local\Vivaldi",
+              r"AppData\Local\Opera Software")
 # Environment variables passed to the child (everything else, e.g. API keys, is dropped).
 SAFE_ENV = {"SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "PATH", "SYSTEMDRIVE", "OS", "PROGRAMDATA",
             "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "PROGRAMFILES", "PROGRAMFILES(X86)",
@@ -113,12 +124,27 @@ def is_within(child, parent):
     return c == p or c.startswith(p.rstrip("\\") + "\\")
 
 
-def forbidden_grant(path, home):
+def real_norm(p):
+    """norm_path + resolve symlinks / junctions (Windows only). A grant lands on the TARGET, so every check must look at it:
+    a junction `C:\\work\\link` -> `~\\.ssh` must be refused like `~\\.ssh` itself."""
+    p = norm_path(p)
+    if os.name == "nt":
+        try:
+            return norm_path(os.path.realpath(p))
+        except (OSError, ValueError):
+            pass
+    return p
+
+
+def forbidden_grant(path, home, protect=()):
     """Return a reason string if granting `path` would expose secrets or is absurdly broad."""
     if ntpath.splitdrive(norm_path(path))[1] in ("", "\\"):
         return "drive roots are never granted"
     if is_within(home, path):
         return "the user profile (or one of its parents) is never granted"
+    for prot in protect:                              # mshbox's own journal folder: sandboxed code must never edit it
+        if is_within(path, prot) or is_within(prot, path):
+            return "it is, contains, or sits inside mshbox's own state folder (%s)" % prot
     for rel in SECRET_REL:
         secret = ntpath.join(home, rel)
         if is_within(path, secret) or is_within(secret, path):
@@ -131,33 +157,141 @@ def system_dirs(env):
     return [norm_path(env[k]) for k in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432") if env.get(k)]
 
 
-def plan_grants(rw, ro, exe_dir, cwd, home, sysdirs, isdir=os.path.isdir, exists=os.path.exists):
-    """Compute the minimal list of {'path','mask','dir'} grants. Raises SandboxError on anything unsafe."""
-    want = [(norm_path(p), MASK_RW, "rw") for p in rw] + [(norm_path(p), MASK_RO, "ro") for p in ro]
-    want.append((norm_path(exe_dir), MASK_RO, "executable folder"))
-    out = []
-    for path, mask, why in want:
+def plan_grants(rw, ro, exe_dir, cwd, home, sysdirs, isdir=os.path.isdir, exists=os.path.exists,
+                real=real_norm, protect=(), ro_opt=()):
+    """Compute the minimal list of {'path','mask','dir'} grants. Raises SandboxError on anything unsafe.
+    Every path is resolved through `real` (symlinks/junctions) BEFORE it is checked or granted.
+    `ro_opt` = best-effort read-only folders (e.g. tool folders from PATH): a missing, forbidden or unreadable one is
+    skipped (grant marked 'optional') instead of failing the whole run; the command then just cannot see that folder."""
+    home = real(home)
+    want = [(p, MASK_RW, "rw", False) for p in rw] + [(p, MASK_RO, "ro", False) for p in ro]
+    want.append((exe_dir, MASK_RO, "executable folder", False))
+    want += [(p, MASK_RO, "ro (optional)", True) for p in ro_opt]
+    out, seen = [], set()
+    for given, mask, why, optional in want:
+        shown = norm_path(given)
+        path = real(shown)
         if not exists(path):
-            raise SandboxError("%s path does not exist: %s" % (why, path))
+            if optional:
+                continue
+            raise SandboxError("%s path does not exist: %s" % (why, shown))
         if mask == MASK_RO and any(is_within(path, s) for s in sysdirs):
             continue                                  # already readable by all app packages
-        bad = forbidden_grant(path, home)
+        bad = forbidden_grant(path, home, protect) or (forbidden_grant(shown, home, protect) if path_key(shown) != path_key(path) else None)
         if bad:
-            raise SandboxError("refusing to grant %s (%s): %s" % (path, why, bad))
-        out.append({"path": path, "mask": mask, "dir": bool(isdir(path))})
+            if optional:
+                continue
+            raise SandboxError("refusing to grant %s (%s): %s" % (shown if path_key(shown) == path_key(path) else "%s -> %s" % (shown, path), why, bad))
+        if (path_key(path), mask, optional) in seen:
+            continue
+        seen.add((path_key(path), mask, optional))
+        g = {"path": path, "mask": mask, "dir": bool(isdir(path))}
+        if optional:
+            g["optional"] = True
+        out.append(g)
     keep = []
     for i, g in enumerate(out):                       # drop grants already covered by another one
         for j, o in enumerate(out):
             if i == j or not o["dir"] or not is_within(g["path"], o["path"]) or o["mask"] & g["mask"] != g["mask"]:
                 continue
+            if o.get("optional") and not g.get("optional"):
+                continue                              # a best-effort grant must never stand in for a required one
             if path_key(o["path"]) != path_key(g["path"]) or o["mask"] != g["mask"] or j < i:
                 break
         else:
             keep.append(g)
-    covered = any(g["dir"] and is_within(cwd, g["path"]) for g in keep) or any(is_within(cwd, s) for s in sysdirs)
+    rcwd = real(cwd)
+    covered = any(g["dir"] and not g.get("optional") and is_within(rcwd, g["path"]) for g in keep) or any(is_within(rcwd, s) for s in sysdirs)
     if not covered:
         raise SandboxError("--cwd %s must be inside an --rw/--ro path" % cwd)
     return keep
+
+
+def suggest_ro(path_env, extra, root, home, sysdirs, isdir=os.path.isdir, real=real_norm, sep=None, limit=12):
+    """Best-effort read-only folders for `ro_opt`/`ro_optional`: tool folders from PATH (+ `extra`) that are not already
+    readable (system dirs), not inside the project, and not protected. Store stubs (WindowsApps) are skipped: they cannot be shared."""
+    out, home = [], real(home)
+    for d in (path_env or "").split(sep or os.pathsep) + list(extra or []):
+        d = d.strip().strip('"')
+        if not d or not isdir(d):
+            continue
+        n = real(d)
+        low = path_key(n)
+        if "\\windowsapps" in low or is_within(n, root) or any(is_within(n, x) for x in sysdirs) or forbidden_grant(n, home):
+            continue
+        if n not in out:
+            out.append(n)
+    return out[:limit]
+
+
+# ---- secret-looking files inside a granted folder (we cannot hide them: only warn) and tamper watch -------------------
+SECRET_FILES = (".env", ".env.*", "*.pem", "*.pfx", "*.p12", "*.key", "*.ppk", "*.kdbx", "id_rsa*", "id_dsa*", "id_ecdsa*",
+                "id_ed25519*", ".npmrc", ".pypirc", ".netrc", ".git-credentials", "credentials", "credentials.json",
+                "secrets.json", "secrets.yml", "secrets.yaml", "service-account*.json", "terraform.tfstate", "*.tfvars")
+SECRET_FILES_OK = (".env.example", ".env.sample", ".env.template", ".env.dist", ".env.defaults", "*.pub", "*.example")
+SCAN_SKIP = frozenset((".git", "node_modules", ".venv", "venv", "env", "__pycache__", "site-packages", "target", "dist", "build",
+                       ".tox", ".mypy_cache", ".pytest_cache", ".idea", ".gradle"))
+
+
+def scan_secrets(roots, max_entries=4000, max_depth=4, budget=0.3, clock=time.monotonic):
+    """Bounded walk (entries / depth / seconds) of the --rw roots for files that look like credentials. Returns paths.
+    A command inside the sandbox CAN read everything under --rw, and AppContainer cannot deny a single file, so this only warns."""
+    found, seen, t0 = [], 0, clock()
+    stack = [(r, 0) for r in roots]
+    while stack and seen < max_entries and clock() - t0 < budget and len(found) < 20:
+        d, depth = stack.pop()
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    seen += 1
+                    name = e.name.lower()
+                    try:
+                        is_dir = e.is_dir(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if is_dir:
+                        if depth < max_depth and name not in SCAN_SKIP:
+                            stack.append((e.path, depth + 1))
+                    elif any(fnmatch.fnmatch(name, p) for p in SECRET_FILES) and not any(fnmatch.fnmatch(name, p) for p in SECRET_FILES_OK):
+                        found.append(e.path)
+        except OSError:
+            continue
+    return sorted(found)[:20]
+
+
+# Files that RUN CODE later, outside the sandbox (git hooks and git config, editor tasks, direnv). A sandboxed command that
+# can write them could plant something that fires when you run `git commit` yourself. We cannot deny writes (AppContainer
+# ignores DENY ACEs), so mshbox takes a snapshot before the run and reports what changed afterwards.
+WATCH_REL = ((".git", "hooks"), (".git", "config"), (".gitattributes",), (".vscode", "tasks.json"), (".vscode", "settings.json"),
+             (".vscode", "launch.json"), (".envrc",), (".husky",))
+
+
+def watch_snapshot(roots):
+    snap = {}
+    for root in roots:
+        for rel in WATCH_REL:
+            p = os.path.join(root, *rel)
+            try:
+                names = [os.path.join(p, n) for n in os.listdir(p)] if os.path.isdir(p) else [p]
+                for q in names:
+                    if os.path.isfile(q):
+                        st = os.stat(q)
+                        snap[q] = (st.st_size, st.st_mtime_ns)
+            except OSError:
+                continue
+    return snap
+
+
+def watch_diff(before, after):
+    out = []
+    for p in sorted(set(before) | set(after)):
+        if p not in before:
+            out.append("created: " + p)
+        elif p not in after:
+            out.append("deleted: " + p)
+        elif before[p] != after[p]:
+            out.append("modified: " + p)
+    return out
 
 
 def build_env(parent, extra, temp_dir):
@@ -254,6 +388,7 @@ def _structs(ct, wt):
         ("PerProcessUserTimeLimit", ct.c_int64), ("PerJobUserTimeLimit", ct.c_int64), ("LimitFlags", DW),
         ("MinimumWorkingSetSize", ct.c_size_t), ("MaximumWorkingSetSize", ct.c_size_t), ("ActiveProcessLimit", DW),
         ("Affinity", ct.c_size_t), ("PriorityClass", DW), ("SchedulingClass", DW)]
+    class JOBOBJECT_BASIC_UI_RESTRICTIONS(S): _fields_ = [("UIRestrictionsClass", DW)]
     class IO_COUNTERS(S): _fields_ = [(n, ct.c_uint64) for n in ("r_ops", "w_ops", "o_ops", "r_bytes", "w_bytes", "o_bytes")]
     class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(S): _fields_ = [
         ("Basic", JOBOBJECT_BASIC_LIMIT_INFORMATION), ("Io", IO_COUNTERS), ("ProcessMemoryLimit", ct.c_size_t),
@@ -264,6 +399,8 @@ def _structs(ct, wt):
 class Win32:
     """Thin wrappers over documented Win32 calls. Every method raises SandboxError with a readable
     message on failure; SIDs cross this boundary as strings (S-1-15-2-...)."""
+
+    parallel_ok = True      # ACL edits on different paths are independent calls; the orchestration may run them in threads  # VERIFY
 
     def __init__(self):
         if os.name != "nt":
@@ -453,7 +590,7 @@ class Win32:
         ct = self.ct
         job = self.f.CreateJobObjectW(None, None)
         self._ok(job, "CreateJobObject")
-        info, flags = self.T.JOBOBJECT_EXTENDED_LIMIT_INFORMATION(), 0x2000   # KILL_ON_JOB_CLOSE
+        info, flags = self.T.JOBOBJECT_EXTENDED_LIMIT_INFORMATION(), 0x2000 | 0x400   # KILL_ON_JOB_CLOSE | DIE_ON_UNHANDLED_EXCEPTION (no crash dialog can hang the tree)
         if mem_mb:
             flags |= 0x200                             # JOB_MEMORY
             info.JobMemoryLimit = int(mem_mb) << 20
@@ -465,6 +602,11 @@ class Win32:
             err = self._err("SetInformationJobObject")
             self.f.CloseHandle(job)
             raise err
+        # Best effort (never fatal): the job's processes may not touch the clipboard, global atoms, display settings, system
+        # parameters, other desktops or ExitWindows. USER handles are NOT restricted (console apps need them).  # VERIFY: class 4
+        ui = self.T.JOBOBJECT_BASIC_UI_RESTRICTIONS()
+        ui.UIRestrictionsClass = 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80
+        self.f.SetInformationJobObject(job, 4, ct.byref(ui), ct.sizeof(ui))
         return job
 
     def _sa(self):
@@ -593,25 +735,229 @@ def win32():
 _exists, _isdir = os.path.exists, os.path.isdir      # indirection so tests can fake the filesystem
 
 
-class SandboxProcess:
-    """subprocess-like handle: .stdout (binary pipe), .stderr (None if merged), .pid, wait(), poll(),
-    kill(), returncode, timed_out. ACEs/profile are removed automatically when the process ends."""
+def _each(w, fn, items, stop):
+    """Run fn(item) for every item and return the exceptions. In threads when the Win32 layer says it is safe (real ACL
+    calls are slow and independent); strictly in order otherwise. stop=True: sequential mode stops at the first error."""
+    errs = []
+    if len(items) > 1 and getattr(w, "parallel_ok", False):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(4, len(items))) as ex:
+            for fut in [ex.submit(fn, i) for i in items]:
+                try:
+                    fut.result()
+                except Exception as e:
+                    errs.append(e)
+        return errs
+    for i in items:
+        try:
+            fn(i)
+        except Exception as e:
+            errs.append(e)
+            if stop:
+                break
+    return errs
 
-    def __init__(self, w, journal, argv):
-        self.w, self.journal, self.argv = w, journal, list(argv)
+
+class Box:
+    """One AppContainer profile plus its ACL grants. A one-shot run owns one; with reuse=True several commands share one, so
+    the (slow) ACL grant/revoke over the project tree is paid ONCE instead of on every command. Journal first, fail closed,
+    idempotent close(); grants can only grow (extend) and the journal is rewritten BEFORE each new ACE."""
+
+    def __init__(self, w, journal, rw, ro, ro_opt=()):
+        self.w, self.journal = w, journal
+        self.rw, self.ro, self.ro_opt = [real_norm(p) for p in rw], list(ro), list(ro_opt)
         self.run_id = secrets.token_hex(8)
         self.name = "mshbox." + self.run_id            # <= 64 chars, allowed charset
-        self.sid = self.folder = None
-        self.granted, self.grants = [], []
-        self.profile_created = self.journaled = False
+        self.sid = self.folder = self.temp = None
+        self.granted, self.grants, self.warnings = [], [], []
+        self.profile_created = self.journaled = self.closed = False
+        self.owner_start = None
+        self.procs = set()
+        self.lock = threading.RLock()
+        self.home = os.path.expanduser("~")
+        jd = norm_path(journal.dir)
+        parent = ntpath.dirname(jd)
+        self.protect = (jd,) + ((parent,) if ntpath.basename(parent).lower() == "mshbox" else ())
+
+    def _plan(self, exe_dir, cwd):
+        return plan_grants(self.rw, self.ro, exe_dir, cwd, self.home, system_dirs(os.environ), _isdir, _exists,
+                           protect=self.protect, ro_opt=self.ro_opt)
+
+    def _write_journal(self):
+        self.journal.write({"version": 1, "run_id": self.run_id, "name": self.name, "sid": self.sid,
+                            "owner_pid": os.getpid(), "owner_start": self.owner_start,
+                            "grants": self.grants, "created": time.time()})
+
+    def _grant(self, grants):
+        w = self.w
+        par = len(grants) > 1 and getattr(w, "parallel_ok", False)
+        if par:
+            self.granted.extend(grants)                # recorded first: revoke is idempotent, a half-done add is not
+
+        def add(g):
+            if not par:
+                self.granted.append(g)                 # sequential: recorded right before its own add, so none is revoked unattempted
+            try:
+                w.add_ace(g["path"], self.sid, g["mask"], g["dir"])
+            except SandboxError as e:
+                if not g.get("optional"):
+                    raise
+                self.warnings.append("no read access to %s inside the sandbox: %s" % (g["path"], e))
+        errs = _each(w, add, grants, stop=True)
+        if errs:
+            raise errs[0]
+
+    def open(self, exe_dir, cwd):
+        """Strictly ordered; any exception leaves the caller to call close() (full rollback)."""
+        w = self.w
+        self.grants = self._plan(exe_dir, cwd)
+        self.sid = w.derive_container_sid(self.name)
+        self.owner_start = w.process_start(os.getpid())
+        self._write_journal()                          # BEFORE any ACL/profile change
+        self.journaled = True
+        created_sid = w.create_profile(self.name)
+        self.profile_created = True                    # set BEFORE the check: a mismatch must still delete the profile
+        if created_sid != self.sid:
+            raise SandboxError("AppContainer SID mismatch after profile creation")
+        self.folder = w.container_folder(self.sid)
+        self.temp = w.ensure_temp(self.folder)
+        self._grant(self.grants)
+        try:
+            self.warnings += ["secret-looking file inside --rw (the command can read it): %s" % p for p in scan_secrets(self.rw)]
+        except Exception:
+            pass
+
+    def extend(self, exe_dir, cwd):
+        """A later command may need a folder the box does not cover yet (another tool, another cwd): add only what is missing."""
+        with self.lock:
+            if self.closed:
+                raise SandboxError("sandbox session is closed")
+            plan = self._plan(exe_dir, cwd)
+            have = {(path_key(g["path"]), g["mask"]) for g in self.granted}
+            new = [g for g in plan if (path_key(g["path"]), g["mask"]) not in have]
+            if new:
+                self.grants = self.grants + new
+                self._write_journal()                  # BEFORE the new ACEs
+                self._grant(new)
+
+    def detach(self, proc):
+        with self.lock:
+            self.procs.discard(proc)
+
+    def close(self):
+        """Idempotent teardown: kill what still runs, remove exactly the ACEs added, delete the profile, delete the journal."""
+        with self.lock:
+            if self.closed:
+                return
+            self.closed, w, problems = True, self.w, []
+            for p in list(self.procs):
+                try:
+                    if p.job and not p._released:
+                        w.terminate_job(p.job)
+                except Exception:
+                    pass
+
+            def revoke(g):
+                try:
+                    w.remove_aces(g["path"], self.sid)
+                except SandboxError:
+                    if _exists(g["path"]):
+                        raise
+            problems += [str(e) for e in _each(w, revoke, self.granted, stop=False)]
+            if self.profile_created:
+                try:
+                    w.delete_profile(self.name)
+                except SandboxError as e:
+                    problems.append(str(e))
+            if problems:                               # keep the journal so `mshbox cleanup` can retry
+                sys.stderr.write("mshbox: WARNING cleanup incomplete (run `mshbox cleanup`): %s\n" % "; ".join(problems))
+            elif self.journaled:
+                self.journal.remove(self.run_id)
+
+
+_POOL, _POOL_LOCK, _POOL_MAX, _POOL_HOOKED = collections.OrderedDict(), threading.RLock(), 3, []
+
+
+def _pool_key(journal, rw, ro, ro_opt):
+    k = lambda xs: tuple(sorted(path_key(x) for x in xs))
+    return (os.path.normcase(journal.dir), k(rw), k(ro), k(ro_opt))
+
+
+def close_all():
+    """Close every shared box (revoke ACEs, delete profiles). Hosts should call this when they exit; it also runs atexit."""
+    with _POOL_LOCK:
+        boxes = list(_POOL.values())
+        _POOL.clear()
+    for b in boxes:
+        b.close()
+
+
+def _pool_add(key, box):
+    with _POOL_LOCK:
+        _POOL[key] = box
+        if not _POOL_HOOKED:
+            _POOL_HOOKED.append(1)
+            atexit.register(close_all)
+        while len(_POOL) > _POOL_MAX:                  # evict the oldest box that has nothing running
+            idle = [k for k, b in _POOL.items() if k != key and not b.procs]
+            if not idle:
+                break
+            _POOL.pop(idle[0]).close()
+
+
+class SandboxProcess:
+    """subprocess-like handle: .stdout (binary pipe), .stderr (None if merged), .pid, wait(), poll(),
+    kill(), returncode, timed_out. .tampered = files that run code later (git hooks, ...) that the command changed;
+    .warnings = notes from setup (secret-looking files, optional folders that could not be granted).
+    ACEs/profile are removed automatically when the process ends, unless the box is shared (reuse=True): then at close_all()."""
+
+    def __init__(self, w, journal, argv, shared=False):
+        self.w, self.journal, self.argv = w, journal, list(argv)
+        self.box, self.shared = None, shared
         self.job = self.hproc = self.pid = None
         self.stdout = self.stderr = None
         self.returncode, self.timed_out = None, False
+        self.tampered, self.warnings, self._before = [], [], {}
         self._raw_reads, self._released = [], False
         self._lock, self._done = threading.RLock(), threading.Event()
 
+    # the box owns the container identity; these keep the old attribute names working
+    sid = property(lambda s: s.box and s.box.sid)
+    folder = property(lambda s: s.box and s.box.folder)
+    name = property(lambda s: s.box and s.box.name)
+    run_id = property(lambda s: s.box and s.box.run_id)
+    grants = property(lambda s: s.box.grants if s.box else [])
+    granted = property(lambda s: s.box.granted if s.box else [])
+    profile_created = property(lambda s: bool(s.box and s.box.profile_created))
+    journaled = property(lambda s: bool(s.box and s.box.journaled))
+
+    def _get_box(self, exe_dir, cwd, rw, ro, ro_opt):
+        if not self.shared:
+            self.box = Box(self.w, self.journal, rw, ro, ro_opt)
+            self.box.open(exe_dir, cwd)               # a failure is rolled back by _release() -> box.close()
+            return
+        key = _pool_key(self.journal, rw, ro, ro_opt)
+        with _POOL_LOCK:
+            box = _POOL.get(key)
+            if box is not None and box.closed:
+                _POOL.pop(key, None)
+                box = None
+            try:
+                if box is None:
+                    box = self.box = Box(self.w, self.journal, rw, ro, ro_opt)
+                    box.open(exe_dir, cwd)
+                    _pool_add(key, box)
+                else:
+                    self.box = box
+                    box.extend(exe_dir, cwd)
+            except BaseException:
+                _POOL.pop(key, None)                   # fail closed: a half-extended box is thrown away completely
+                if self.box is not None:
+                    self.box.close()
+                raise
+
     # ---- startup: strictly ordered; any exception => full rollback and the command never ran ----
-    def _start(self, argv, cwd, rw, ro, net, timeout, mem_mb, procs, extra_env, merge, cmdline=None):
+    def _start(self, argv, cwd, rw, ro, net, timeout, mem_mb, procs, extra_env, merge, cmdline=None, ro_opt=()):
         w = self.w
         cwd = norm_path(cwd)
         if not argv:
@@ -619,24 +965,16 @@ class SandboxProcess:
         if not _isdir(cwd):
             raise SandboxError("--cwd is not a directory: %s" % cwd)
         exe, argv = resolve_exe(argv, cwd, os.environ.get("PATH", ""))
-        self.grants = plan_grants(rw, ro, ntpath.dirname(exe), cwd, os.path.expanduser("~"),
-                                  system_dirs(os.environ), _isdir, _exists)
-        self.sid = w.derive_container_sid(self.name)
-        self.journal.write({"version": 1, "run_id": self.run_id, "name": self.name, "sid": self.sid,
-                            "owner_pid": os.getpid(), "owner_start": w.process_start(os.getpid()),
-                            "grants": self.grants, "created": time.time()})   # BEFORE any ACL/profile change
-        self.journaled = True
-        created_sid = w.create_profile(self.name)
-        self.profile_created = True                    # set BEFORE the check: a mismatch must still delete the profile
-        if created_sid != self.sid:
-            raise SandboxError("AppContainer SID mismatch after profile creation")
-        self.folder = w.container_folder(self.sid)
-        temp = w.ensure_temp(self.folder)
-        for g in self.grants:
-            self.granted.append(g)                     # recorded first: revoke is idempotent, a half-done add is not
-            w.add_ace(g["path"], self.sid, g["mask"], g["dir"])
+        self._get_box(ntpath.dirname(exe), cwd, rw, ro, ro_opt)
+        box = self.box
+        with box.lock:
+            if box.closed:
+                raise SandboxError("sandbox session was closed")
+            box.procs.add(self)
+        self.warnings = list(box.warnings)
         self.job = w.create_job(mem_mb, procs)
-        envblock = env_block(build_env(os.environ, extra_env, temp))
+        envblock = env_block(build_env(os.environ, extra_env, box.temp))
+        self._before = watch_snapshot(box.rw)
         child_side = []
         try:
             nul = w.open_nul(); child_side.append(nul)
@@ -644,7 +982,7 @@ class SandboxProcess:
             w_err = w_out
             if not merge:
                 r_err, w_err = w.pipe(); self._raw_reads.append(r_err); child_side.append(w_err)
-            self.hproc, hthread, self.pid = w.spawn(exe, cmdline or build_cmdline(argv), cwd, envblock, self.sid, net, (nul, w_out, w_err))
+            self.hproc, hthread, self.pid = w.spawn(exe, cmdline or build_cmdline(argv), cwd, envblock, box.sid, net, (nul, w_out, w_err))
             child_side.append(hthread)
             w.assign_and_resume(self.job, self.hproc, hthread)   # suspended until it is inside the job
         finally:
@@ -657,7 +995,7 @@ class SandboxProcess:
         threading.Thread(target=self._watch, args=(timeout,), daemon=True).start()
 
     def _watch(self, timeout):
-        """Wait for exit/timeout, then ALWAYS tear down (kills stragglers, removes ACEs, deletes profile)."""
+        """Wait for exit/timeout, then ALWAYS tear down (kills stragglers; removes ACEs and the profile unless shared)."""
         w, rc = self.w, EXIT_SETUP
         try:
             r = w.wait_process(self.hproc, None if timeout is None else max(1, int(timeout * 1000)))
@@ -671,6 +1009,10 @@ class SandboxProcess:
         except Exception as e:
             sys.stderr.write("mshbox: watcher error: %s\n" % e)
         finally:
+            try:
+                self.tampered = watch_diff(self._before, watch_snapshot(self.box.rw))
+            except Exception:
+                pass
             self._release()
             self.returncode = rc
             self._done.set()
@@ -680,7 +1022,7 @@ class SandboxProcess:
         with self._lock:
             if self._released:
                 return
-            self._released, w, problems = True, self.w, []
+            self._released, w = True, self.w
             atexit.unregister(self._release)           # a long-lived host (an agent) must not pile up one callback per command
             for h in self._raw_reads:
                 w.close(h)
@@ -691,21 +1033,10 @@ class SandboxProcess:
                 except Exception:
                     pass
             w.close(self.job), w.close(self.hproc)     # closing the job also kills the tree (KILL_ON_JOB_CLOSE)
-            for g in self.granted:
-                try:
-                    w.remove_aces(g["path"], self.sid)
-                except SandboxError as e:
-                    if _exists(g["path"]):
-                        problems.append(str(e))
-            if self.profile_created:
-                try:
-                    w.delete_profile(self.name)
-                except SandboxError as e:
-                    problems.append(str(e))
-            if problems:                               # keep the journal so `mshbox cleanup` can retry
-                sys.stderr.write("mshbox: WARNING cleanup incomplete (run `mshbox cleanup`): %s\n" % "; ".join(problems))
-            elif self.journaled:
-                self.journal.remove(self.run_id)
+            if self.box is not None:
+                self.box.detach(self)
+                if not self.shared:
+                    self.box.close()
 
     # ---- subprocess-like API ----
     def wait(self, timeout=None):
@@ -728,13 +1059,15 @@ class SandboxProcess:
 
 
 def launch(argv, cwd, rw=(), ro=(), net=False, timeout=None, mem_mb=None, procs=None, env=None,
-           merge_stderr=True, journal=None, cmdline=None):
+           merge_stderr=True, journal=None, cmdline=None, reuse=False, ro_optional=()):
     """Start argv in the sandbox or raise SandboxError (nothing is left behind, command not run).
     `cmdline`: optional RAW command line used verbatim instead of quoting argv with the C-runtime rules. argv[0] is still the
-    executable (resolved and granted). Needed for `cmd.exe /c <text>` where cmd parses the text itself and `\\"` is not an escape."""
-    p = SandboxProcess(win32(), journal or Journal(), argv)
+    executable (resolved and granted). Needed for `cmd.exe /c <text>` where cmd parses the text itself and `\\"` is not an escape.
+    `reuse=True`: commands with the same rw/ro/ro_optional share ONE container and ONE set of ACL grants (fast; call close_all()
+    when the host exits). `ro_optional`: best-effort read-only folders (see suggest_ro): never fatal if one cannot be granted."""
+    p = SandboxProcess(win32(), journal or Journal(), argv, shared=reuse)
     try:
-        p._start(list(argv), cwd, rw, ro, net, timeout, mem_mb, procs, env, merge_stderr, cmdline)
+        p._start(list(argv), cwd, rw, ro, net, timeout, mem_mb, procs, env, merge_stderr, cmdline, ro_optional)
     except BaseException as e:
         if p.hproc:
             try:
@@ -938,9 +1271,35 @@ def selftest():
                             "--cwd", ws, "--"] + cmd, capture_output=True, timeout=60)
         return verdict(r.returncode == EXIT_SETUP and not os.path.exists(marker), "rc=%s" % r.returncode)
 
+    def t8():                                                 # reuse=True: two commands, ONE container, ACEs gone after close_all()
+        a = launch(bat("t8a.bat", "echo one> r1.txt\r\n"), ws, rw=[ws], reuse=True)
+        a.stdout.read()
+        a.wait()
+        b = launch(bat("t8b.bat", "type r1.txt\r\n"), ws, rw=[ws], reuse=True)
+        out = b.stdout.read().decode("utf-8", "replace")
+        b.wait()
+        box, same = a.box, a.sid == b.sid
+        close_all()
+        left = [g["path"] for g in box.grants if _exists(g["path"]) and w.has_ace(g["path"], box.sid)]
+        gone = not os.path.isdir(box.folder) and not w.profile_exists(box.name, box.sid)
+        return verdict(same and "one" in out and not left and gone,
+                       "same_container=%s out=%r ACEs_left=%s profile_gone=%s" % (same, out.strip()[:60], left, gone))
+
+    def t9():                                                 # a command that edits .git\config is reported (detection, not prevention)
+        os.makedirs(os.path.join(ws, ".git", "hooks"), exist_ok=True)
+        with open(os.path.join(ws, ".git", "config"), "w") as f:
+            f.write("[core]\n")
+        time.sleep(0.05)
+        p = launch(bat("t9.bat", "echo hacked>> .git\\config\r\n"), ws, rw=[ws])
+        procs.append(p)
+        p.stdout.read()
+        p.wait()
+        return verdict(any("config" in t for t in p.tampered), "tampered=%s" % p.tampered)
+
     names = [("write inside --rw succeeds", t1), ("write outside --rw fails", t2), ("decoy secret unreadable", t3),
              ("network blocked by default, allowed with --net", t4), ("grandchild killed on timeout", t5),
-             ("ACEs + profile + journal gone after runs", t6), ("broken setup exits 125, command not run", t7)]
+             ("ACEs + profile + journal gone after runs", t6), ("broken setup exits 125, command not run", t7),
+             ("reuse: two commands share one container, fully cleaned at close", t8), ("edit of .git\\config is reported", t9)]
     try:
         for i, (name, fn) in enumerate(names, 1):
             try:
@@ -995,6 +1354,8 @@ def build_parser():
     r.add_argument("--procs", type=_pos, metavar="N", help="max simultaneous processes (includes cmd.exe itself)")
     r.add_argument("--cwd", metavar="DIR")
     r.add_argument("--env", action="append", default=[], type=_env_pair, metavar="KEY=VAL")
+    r.add_argument("--quiet", action="store_true", help="no notes about secret-looking files or changed git hooks")
+    sub.add_parser("check", help="1-second health check: can a container be created and removed here? (exit 0 = yes)")
     sub.add_parser("selftest", help="run the built-in checklist")
     sub.add_parser("cleanup", help="repair leftovers of crashed runs")
     return p
@@ -1023,6 +1384,9 @@ def cmd_run(ns, command):
     except Exception as e:                             # fail closed: ANY error => command not run
         sys.stderr.write("mshbox: sandbox setup failed, command NOT run: %s\n" % e)
         return EXIT_SETUP
+    if not ns.quiet:
+        for note in (getattr(p, "warnings", None) or [])[:10]:
+            sys.stderr.write("mshbox: note: %s\n" % note)
     pumps = [threading.Thread(target=_pump, args=(p.stdout, sys.stdout.buffer), daemon=True),
              threading.Thread(target=_pump, args=(p.stderr, sys.stderr.buffer), daemon=True)]
     for t in pumps:
@@ -1041,6 +1405,8 @@ def cmd_run(ns, command):
         p.wait(15)
     for t in pumps:
         t.join(5)
+    if getattr(p, "tampered", None) and not ns.quiet:
+        sys.stderr.write("mshbox: WARNING the command changed files that run code later (outside the sandbox):\n  %s\n" % "\n  ".join(p.tampered[:10]))
     if interrupted:
         sys.stderr.write("mshbox: interrupted, process tree killed\n")
         return EXIT_INTERRUPT
@@ -1054,13 +1420,44 @@ def cmd_run(ns, command):
     return p.returncode
 
 
+def check():
+    """Create and delete one empty container (journalled like a real run). Cheap enough for a host to call at startup."""
+    try:
+        w, j = win32(), Journal()
+    except SandboxError as e:
+        sys.stderr.write("mshbox check: %s\n" % e)
+        return EXIT_SETUP
+    rid = secrets.token_hex(8)
+    name, created = "mshbox." + rid, False
+    try:
+        sid = w.derive_container_sid(name)
+        j.write({"version": 1, "run_id": rid, "name": name, "sid": sid, "owner_pid": os.getpid(),
+                 "owner_start": w.process_start(os.getpid()), "grants": [], "created": time.time()})
+        w.create_profile(name)
+        created = True
+        w.delete_profile(name)
+        created = False
+        j.remove(rid)
+    except SandboxError as e:
+        sys.stderr.write("mshbox check: FAILED: %s\n" % e)
+        if created:
+            try:
+                w.delete_profile(name)
+                j.remove(rid)
+            except SandboxError:
+                pass
+        return EXIT_SETUP
+    print("mshbox %s ok (api %d)" % (__version__, API_VERSION))
+    return 0
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     head, command = split_command(argv)
     parser = build_parser()
     ns = parser.parse_args(head)
     if ns.cmd is None:
-        parser.error("a subcommand is required (run, selftest, cleanup)")
+        parser.error("a subcommand is required (run, check, selftest, cleanup)")
     if ns.cmd == "run":
         if not command:
             parser.error("missing COMMAND after `--`")
@@ -1069,6 +1466,8 @@ def main(argv=None):
         parser.error("unexpected arguments after `--`")
     if ns.cmd == "selftest":
         return selftest()
+    if ns.cmd == "check":
+        return check()
     try:
         done, skipped, failed = cleanup()
     except SandboxError as e:

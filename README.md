@@ -4,10 +4,11 @@ Run **one command** on Windows inside a per-run [AppContainer](https://learn.mic
 with restricted filesystem and network access. No admin rights, no UAC prompt, no driver, no service,
 no firewall rule, no compiled helper, **standard-library Python only** (ctypes + Win32).
 
-> **Status: alpha and unaudited.** The built-in `selftest` passes 7/7 on one real machine (Windows 11,
-> Python 3.14, standard non-admin user). It has **not** been tried on other Windows versions, so run
-> `mshbox selftest` on yours before you rely on it, and read [SECURITY.md](SECURITY.md). Items still
-> unconfirmed are listed under [Verification status](#verification-status).
+> **Status: alpha and unaudited.** The built-in `selftest` passed 7/7 with version 0.1.0a2 and **9/9 with
+> version 0.1.0a3** on real Windows 11 (builds 26200 and 26300, Python 3.14, standard non-admin user). Parallel ACL
+> grants with several `--ro` paths and junction refusal have **not** been exercised on real Windows yet. Run
+> `mshbox selftest` on yours before you rely on it, and read [SECURITY.md](SECURITY.md). Items still unconfirmed are
+> listed under [Verification status](#verification-status).
 
 mshbox was written as an optional wrapper for a terminal AI agent (`mshlite`) that runs shell commands
 written by an LLM **on the user's own machine**. The goal is **damage control**: stop a mistaken or
@@ -31,15 +32,30 @@ py mshbox.py cleanup
 Requires Windows 8+ (AppContainer) and Python 3.8+. The program is a single file, `mshbox.py`; copy it anywhere.
 No administrator rights are needed for any command.
 
+## What's new in 0.1.0a3
+
+* **Faster:** `reuse=True` lets many commands share one container and one set of ACL grants (the slow part on a big
+  project is granting and revoking ACEs; it is now paid once per session, not once per command). Independent ACL edits
+  run in parallel. `ro_optional` / `suggest_ro()` give best-effort tool folders that can never break a run.
+* **Smarter blocking:** symlinks and junctions are resolved *before* a grant is checked (a junction to `~\.ssh` is refused);
+  mshbox's own journal folder can never be granted; the secret list grew (`.mshcode`, `.claude`, `.codex`, `.gitconfig`,
+  editor and chat-app profiles, ...); secret-looking files *inside* a granted folder (`.env`, `*.pem`, `id_rsa`, ...) are
+  reported; changes to files that run code later outside the sandbox (`.git\hooks`, `.git\config`, `.vscode\tasks.json`, ...)
+  are reported after the run.
+* **Hardened job:** no crash-dialog hangs, and the job may not touch the clipboard, global atoms, display settings or other desktops.
+* **For hosts:** `mshbox check` (1-second health check), `API_VERSION`, `p.warnings`, `p.tampered`, `close_all()`.
+
 ## What it protects
 
 | Goal | How |
 |---|---|
 | No writes outside the paths you name | AppContainer can access **nothing** by default. Only `--rw` paths are writable. |
-| Secrets stay unreadable | `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.mshlite`, browser profiles, etc. are **never granted**, and mshbox *refuses* any grant that equals, contains or sits inside them (see `SECRET_REL`). |
+| Secrets stay unreadable | `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.mshlite`, `~/.mshcode`, browser profiles, etc. are **never granted**, and mshbox *refuses* any grant that equals, contains or sits inside them (see `SECRET_REL`). |
 | No network by default | The container has no capabilities. `--net` adds only `internetClient` (outbound internet). |
 | No runaway trees | A Job Object with kill-on-close, optional `--mem` / `--procs`; the whole tree is killed on timeout, Ctrl+C, or when the root process exits. |
 | No secrets in the environment | The child gets a small allow-list of variables (`PATH`, `SystemRoot`, ...). `OPENAI_API_KEY` and friends are **dropped**; pass what you need with `--env KEY=VAL`. |
+| Symlink / junction tricks | Every grant is resolved to its real target first; the check and the grant both use that target. |
+| Own state is untouchable | The journal folder (`%LOCALAPPDATA%\\mshbox`) can never be granted. |
 | Fail closed | If *any* step fails (profile, SID, ACL grant, job, spawn) mshbox prints the error, rolls back, and exits **125 without running the command**. There is no unsandboxed fallback. |
 | No lasting changes | ACEs and the profile are removed in a `finally`; a journal written *before* any change lets `mshbox cleanup` (and every `run`) repair a crashed run. |
 
@@ -58,6 +74,10 @@ No administrator rights are needed for any command.
 
 AppContainer ignores DENY ACEs, so mshbox cannot "deny" a secret inside a granted folder. The only protection
 is **not granting** it: keep secrets outside any `--rw` / `--ro` path (mshbox also refuses the well-known ones).
+Two **detection-only** helpers cover what cannot be prevented:
+
+* **Secret-looking files** under `--rw` (`.env`, `*.pem`, `id_rsa`, `credentials.json`, ... ; a bounded scan of at most 4000 entries / 4 levels / 0.3 s, skipping `.git`, `node_modules`, virtualenvs) are listed as `mshbox: note:` lines and in `p.warnings`. Placeholders such as `.env.example` and `*.pub` are ignored.
+* **Code-that-runs-later files** (`.git\hooks\*`, `.git\config`, `.gitattributes`, `.husky`, `.vscode\tasks.json|settings.json|launch.json`, `.envrc`) are snapshotted before the run and compared afterwards. A command that plants a git hook would otherwise get code executed the next time *you* run `git commit` outside the sandbox. Changes are printed as a `WARNING` and returned in `p.tampered`; the exit code stays the command's own. Only files directly under `--rw` roots are watched, and a change by a legitimate `git init` also shows up (that is expected).
 
 ## Threat model
 
@@ -83,7 +103,8 @@ an LLM-written or prompt-injected command that, through error or manipulation, t
 
 ```
 mshbox run [--rw PATH]... [--ro PATH]... [--net] [--timeout SEC] [--mem MB] [--procs N]
-           [--cwd DIR] [--env KEY=VAL]... -- COMMAND [ARGS...]
+           [--cwd DIR] [--env KEY=VAL]... [--quiet] -- COMMAND [ARGS...]
+mshbox check            # can a container be created and removed here? exit 0 = yes (about a second)
 mshbox selftest
 mshbox cleanup
 mshbox --version
@@ -114,7 +135,22 @@ code = p.wait()                # 124 on timeout; p.kill(), p.poll(), p.returncod
 ```
 
 `mshbox.run` raises `mshbox.SandboxError` if setup fails; in that case **nothing was started and nothing is left behind**.
-Extra keyword arguments: `mem_mb`, `procs`, `env`, `merge_stderr`, `cmdline` (a RAW command line used verbatim instead of C-runtime quoting of `argv`; needed for `cmd.exe /d /s /c <text>`, where cmd parses the text itself and `\"` is not an escape; `argv[0]` is still the executable that gets resolved and granted).
+Extra keyword arguments: `mem_mb`, `procs`, `env`, `merge_stderr`, `cmdline` (a RAW command line used verbatim instead of C-runtime quoting of `argv`; needed for `cmd.exe /d /s /c <text>`, where cmd parses the text itself and `\"` is not an escape; `argv[0]` is still the executable that gets resolved and granted), and two for long-lived hosts:
+
+```python
+roots = [r"C:\work\proj"]
+tools = mshbox.suggest_ro(os.environ["PATH"], extra=[], root=roots[0], home=os.path.expanduser("~"),
+                          sysdirs=mshbox.system_dirs(os.environ))        # PATH folders worth granting, filtered
+p = mshbox.launch(argv, roots[0], rw=roots, ro_optional=tools, reuse=True, net=True)   # fast path
+p.wait(); print(p.warnings, p.tampered)
+mshbox.close_all()                 # when the host exits (also registered with atexit)
+```
+
+* `reuse=True`: commands with the same `rw` / `ro` / `ro_optional` share one container; a later command that needs one more folder (another tool, another `cwd`) only adds that grant, journalled first. Every command still gets its **own job object**, so timeouts and `kill()` affect that command only. At most 3 shared containers are kept (the oldest idle one is closed). `net` is per command. If extending a shared container fails, it is torn down completely and the next command builds a fresh one.
+* `ro_optional`: best-effort read-only folders. A missing, protected or ungrantable one is skipped (reported in `p.warnings`); the command simply cannot see it. Required `rw` / `ro` paths and the executable's folder still fail closed.
+* `p.warnings` (setup notes) and `p.tampered` (see above) are plain lists of strings. `mshbox.API_VERSION` is `2`.
+
+With `reuse=True` the container, its temp folder and its ACEs live until `close_all()`; if the host crashes, `mshbox cleanup` (or the next `run`) repairs them from the journal exactly as before.
 
 ## Self-test
 
@@ -126,7 +162,7 @@ py -m unittest tests.test_windows_integration -v
 py -m unittest discover -s tests -v
 ```
 
-`selftest` builds a temp workspace under `%TEMP%\mshbox_selftest_*` (it never touches real user files), copies a private Python runtime into it (first run only, 10-15 s) and prints PASS / FAIL / SKIP for:
+`selftest` (9 checks) builds a temp workspace under `%TEMP%\mshbox_selftest_*` (it never touches real user files), copies a private Python runtime into it (first run only, 10-15 s) and prints PASS / FAIL / SKIP for:
 
 1. write inside `--rw` succeeds
 2. write outside `--rw` fails (your profile folder, a drive-root file, and a sibling temp folder)
@@ -135,6 +171,8 @@ py -m unittest discover -s tests -v
 5. a grandchild process is killed on timeout
 6. ACEs, profile folder and journal are gone afterwards
 7. a deliberately broken setup exits **125** and does not run the command
+8. `reuse=True`: two commands share one container (the second sees the first's file) and `close_all()` leaves no ACE and no profile
+9. a command that edits `.git\config` is reported in `p.tampered`
 
 Notes on reading the results: check 2's drive-root target is weak on its own (ordinary users usually cannot create files in `C:\` anyway); the profile-folder and sibling-folder targets are the meaningful ones. A FAIL on 4 can mean "Python could not start inside the container" rather than "network leaked" - the detail text says which.
 
@@ -155,12 +193,12 @@ Notes on reading the results: check 2's drive-root target is weak on its own (or
 
 ## Verification status
 
-**Confirmed on one machine** (Windows 11, build 26200, Python 3.14, non-admin user) by `selftest` 7/7:
-a container can be created and torn down; writes work inside `--rw` and fail outside it; a decoy secret is unreadable; the network is blocked by default and works with `--net`; a grandchild process is killed on timeout; ACEs, profile and journal are gone afterwards; a broken setup exits 125 without running the command. In the same runs, console programs (`cmd.exe`, a private `python.exe`) start with pipes and `CREATE_NO_WINDOW`, and `AssignProcessToJobObject` works on the suspended container process.
+**Confirmed on real Windows** (Windows 11, builds 26200 and 26300, Python 3.14, non-admin user) by `selftest`: 7/7 on version 0.1.0a2 (build 26200) and **9/9 on version 0.1.0a3** (build 26300):
+a container can be created and torn down; writes work inside `--rw` and fail outside it; a decoy secret is unreadable; the network is blocked by default and works with `--net`; a grandchild process is killed on timeout; ACEs, profile and journal are gone afterwards; a broken setup exits 125 without running the command; with `reuse=True` two commands share one container and `close_all()` leaves no ACE and no profile; an edit of `.git\config` is reported in `p.tampered`. In the same runs, console programs (`cmd.exe`, a private `python.exe`) start with pipes and `CREATE_NO_WINDOW`, `AssignProcessToJobObject` works on the suspended container process, and the 0.1.0a3 job settings (UI restrictions, `DIE_ON_UNHANDLED_EXCEPTION`) do not stop ordinary console programs from running.
 
 **Still unconfirmed** (written from documentation; most are tagged `# VERIFY:` in `mshbox.py`):
 
-1. Behaviour on Windows 8 / 10 and on other Windows 11 builds.
+1. Behaviour on Windows 8 / 10 and on Windows 11 builds other than 26200 and 26300.
 2. `SetNamedSecurityInfoW` propagation details: that revoking also removes inherited copies on files the sandbox created, and that each object's inheritance state is left unchanged.
 3. That `INTERNET_CLIENT_SID = S-1-15-3-1` is the `internetClient` capability on every build (it worked on the test machine).
 4. Layout of the `TRUSTEE_W` / `EXPLICIT_ACCESS_W` ctypes structs on 32-bit Python.
@@ -170,6 +208,9 @@ a container can be created and torn down; writes work inside `--rw` and fail out
 8. PID-reuse detection in `cleanup` after a real crash.
 9. That world-readable folders carrying only an `Everyone` ACE are *not* readable from the container (the "secrets stay unreadable" claim assumes profile folders carry no ALL APPLICATION PACKAGES ACE, the default).
 10. Tools beyond Python and `cmd.exe` (git, Node, `curl.exe`, .NET, package managers).
+11. *(0.1.0a3)* Running ACL grants / revokes in parallel threads (`Win32.parallel_ok`) with several paths at once: `selftest` grants about one folder per command, so the threads are not really exercised. Try `run` with a few `--ro` paths, then `cleanup`, and check nothing is left behind.
+12. *(0.1.0a3)* That the job UI restrictions (`JobObjectBasicUIRestrictions`, class 4, flags `0xFE`) actually block clipboard / desktop / display changes. Console programs run fine with them; the call is best effort and its failure is ignored, so the blocking itself is not verified.
+13. *(0.1.0a3)* `os.path.realpath` on junctions, symlinks and `subst` drives behaves as assumed for the grant checks. No real junction has been tested; to try: `mklink /J C:\work\link %USERPROFILE%\.ssh`, then `mshbox run --rw C:\work\link -- cmd /c echo hi` should exit **125** with a message containing `->`.
 
 If you hit a case that is not covered here, please report the Windows build, the exact command and the output.
 
@@ -181,9 +222,36 @@ Public documentation as of late 2026; details change, so check upstream. This is
 * **[Anthropic sandbox-runtime (`srt`)](https://github.com/anthropic-experimental/sandbox-runtime)** targets macOS, Linux and (alpha) Windows with domain-level network filtering through a proxy. Its Windows backend runs commands as a dedicated local user with a Windows Filtering Platform egress fence plus per-session ACEs, which needs a one-time elevated install. That buys more compatibility and finer network control; mshbox gives up both to avoid any elevation.
 * **[OpenAI Codex's Windows sandbox](https://openai.com/index/building-codex-windows-sandbox/)** evaluated AppContainer and concluded it fit open-ended developer workflows poorly (shells, git, Python, package managers); they built write-restricted tokens with a synthetic SID, later an elevated design with dedicated users and firewall rules. mshbox makes the opposite bet: accept the compatibility cost (explicit `--ro` for tools, no localhost) in exchange for no admin rights and kernel-enforced network blocking. Their write-up also reports that applying workspace ACLs can be slow, which applies here too.
 
+* **[landstrip](https://docs.rs/crate/landstrip/latest)** (Rust, "sandbox for coding agents") has an AppContainer backend and an optional restricted-user backend, and opts its AppContainer out of the *ALL APPLICATION PACKAGES* group (LPAC), which closes the world-readable system locations listed above at the cost of granting system folders explicitly. mshbox does not do LPAC yet; see below.
+
+Ideas taken from these projects: a deterministic profile per policy (landstrip) is what `reuse=True` achieves here without a persistent profile; LPAC is the obvious next hardening step; a one-time elevated mode (srt, Codex) is where localhost and per-host network rules would come from.
+
 If you can accept a one-time elevated setup, or need broad tool compatibility, the tools above may suit you better.
 
-## Integration with mshlite
+## Integration with mshcode / mshlite
+
+Pinning: mshcode downloads one fixed commit of `mshbox.py` and checks its SHA256 before saving **and** before every load. After you push a new version, update both constants together:
+
+```
+git rev-parse HEAD                  # -> MSHBOX_COMMIT   (the commit that contains this mshbox.py)
+certutil -hashfile mshbox.py SHA256 # -> MSHBOX_SHA256   (or: python -c "import hashlib;print(hashlib.sha256(open('mshbox.py','rb').read()).hexdigest())")
+```
+
+`.gitattributes` forces LF line endings so the bytes on GitHub match the bytes you hashed. Hash the file **as committed** (`git show HEAD:mshbox.py | python -c "import sys,hashlib;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())"`).
+
+Using the fast path from `win_box_popen` (three small edits, all optional and backwards compatible with older mshbox via the `API_VERSION` check):
+
+```python
+mb = _mshbox()
+fast = getattr(mb, "API_VERSION", 1) >= 2
+ro_opt = mb.suggest_ro(os.environ.get("PATH", ""), cfg_settings().get("sandbox_ro") or [], root, os.path.expanduser("~"),
+                       mb.system_dirs(os.environ)) if fast else None
+proc = mb.launch(argv, cwd, rw=[root], ro=[] if fast else win_box_ro(mb, root), net=..., env=extra_env, merge_stderr=True, cmdline=raw,
+                 **({"reuse": True, "ro_optional": ro_opt} if fast else {}))
+# after the command ends (optional): show proc.warnings once, and ask/notify when proc.tampered is not empty
+```
+
+Everything below is the generic pattern for any host.
 
 A host that already spawns `cmd.exe /c script.bat` prepends the wrapper and switches to a relative `call` (an absolute batch path fails inside the container):
 
@@ -208,6 +276,7 @@ python -m unittest discover -s tests -v
 
 * `tests/test_pure.py` - argument parsing, path normalisation, grant planning, secret-path refusal, command-line quoting (round-tripped through a reference `CommandLineToArgvW` parser), environment filtering, journal I/O. Any OS.
 * `tests/test_orchestration.py` - the real startup / teardown / cleanup logic driven by a **fake** Win32 layer: journal written before any change, the command never spawned when any setup step fails, full rollback, idempotent teardown, tamper-resistant cleanup. Any OS. These prove the *logic*, not that Windows behaves like the fake.
+* `tests/test_v3.py` - the 0.1.0a3 additions: junction / state-folder refusal, optional grants, `suggest_ro`, secret scan, tamper watch, shared container (journal-before-ACE on extend, teardown on failed extend, bounded pool), parallel grants. Any OS, fake Win32 layer.
 * `tests/test_windows_integration.py` - real AppContainer runs, **skipped off Windows**. Run it on your machine; `selftest` is the authoritative check.
 
 ## License
