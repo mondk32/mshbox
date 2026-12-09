@@ -30,7 +30,8 @@ import time
 import types
 
 __version__ = "0.1.0a3"
-API_VERSION = 2   # hosts (mshcode) can check this: 2 = launch(reuse=, ro_optional=), p.tampered, p.warnings, suggest_ro(), close_all()
+API_VERSION = 3   # hosts (mshcode) can check this: 2 = launch(reuse=, ro_optional=), p.tampered, p.warnings, suggest_ro(), close_all(); 3 = warm(), KEEP_AFTER_EXIT
+KEEP_AFTER_EXIT = 0   # seconds a shared container stays alive after the host exits (a detached keeper closes it); 0 = close at exit. The host sets it.
 EXIT_TIMEOUT, EXIT_SETUP, EXIT_INTERRUPT = 124, 125, 130
 
 # --- access masks (winnt.h). Deliberately NO WRITE_DAC, WRITE_OWNER or FILE_DELETE_CHILD. ---
@@ -362,6 +363,42 @@ class Journal:
         try:
             os.remove(self.path(run_id))
         except FileNotFoundError:
+            pass
+
+    def read_one(self, run_id):
+        try:
+            with open(self.path(run_id), encoding="utf-8") as f:
+                rec = json.load(f)
+            for k in ("run_id", "name", "sid", "owner_pid", "grants"):
+                rec[k]
+            return rec
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def claim(self, run_id, stale=60.0, clock=time.time):
+        """Exclusive right to decide the fate of a KEPT container: the keeper (close it) or a new host (adopt it), never both.
+        Atomic create; a claim older than `stale` seconds belongs to a dead claimer and is taken over."""
+        p = self.path(run_id)[:-5] + ".claim"
+        os.makedirs(self.dir, exist_ok=True)
+        for _ in range(2):
+            try:
+                fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                try:
+                    if clock() - os.path.getmtime(p) > stale:
+                        os.remove(p)
+                        continue
+                except OSError:
+                    pass
+                return False
+            os.close(fd)
+            return True
+        return False
+
+    def unclaim(self, run_id):
+        try:
+            os.remove(self.path(run_id)[:-5] + ".claim")
+        except OSError:
             pass
 
 
@@ -772,6 +809,9 @@ class Box:
         self.granted, self.grants, self.warnings = [], [], []
         self.profile_created = self.journaled = self.closed = False
         self.owner_start = None
+        self.owner_pid = os.getpid()
+        self.key = None                                # pool key as JSON (shared boxes): lets a later host find this box again
+        self.keep_until = None
         self.procs = set()
         self.lock = threading.RLock()
         self.home = os.path.expanduser("~")
@@ -784,9 +824,14 @@ class Box:
                            protect=self.protect, ro_opt=self.ro_opt)
 
     def _write_journal(self):
-        self.journal.write({"version": 1, "run_id": self.run_id, "name": self.name, "sid": self.sid,
-                            "owner_pid": os.getpid(), "owner_start": self.owner_start,
-                            "grants": self.grants, "created": time.time()})
+        rec = {"version": 1, "run_id": self.run_id, "name": self.name, "sid": self.sid,
+               "owner_pid": self.owner_pid, "owner_start": self.owner_start,
+               "grants": self.grants, "created": time.time()}
+        if self.key:
+            rec["key"], rec["warnings"] = self.key, self.warnings[:10]
+        if self.keep_until:
+            rec["keep_until"] = self.keep_until
+        self.journal.write(rec)
 
     def _grant(self, grants):
         w = self.w
@@ -844,18 +889,65 @@ class Box:
         with self.lock:
             self.procs.discard(proc)
 
+    def _kill_procs(self):
+        for p in list(self.procs):
+            try:
+                if p.job and not p._released:
+                    self.w.terminate_job(p.job)
+            except Exception:
+                pass
+
+    def keep(self, seconds):
+        """Instead of close(): hand this box to a detached keeper process that closes it in `seconds`, unless a new host adopts it first
+        (see _adopt). Whatever still runs is killed now. True = handed over (this object is finished); False = nothing changed, call close()."""
+        with self.lock:
+            if self.closed or not self.journaled or not self.profile_created or not self.key:
+                return False
+            self._kill_procs()
+            self.keep_until = time.time() + seconds
+            try:
+                self._write_journal()                  # owner is still this host: if anything below fails, cleanup() repairs it as before
+                kp = _spawn_keeper(self.run_id, self.journal.dir)
+                self.owner_pid, self.owner_start = kp.pid, self.w.process_start(kp.pid)
+                self._write_journal()                  # from here the keeper owns it; a keeper that dies is repaired by cleanup() too
+            except Exception:
+                self.keep_until, self.owner_pid, self.owner_start = None, os.getpid(), self.w.process_start(os.getpid())
+                try:
+                    self._write_journal()
+                except Exception:
+                    pass
+                return False
+            self.closed = True
+            return True
+
+    @classmethod
+    def adopt(cls, w, journal, rec, rw, ro, ro_opt, key):
+        """Take over a kept container found in the journal. Caller holds journal.claim(). Raises SandboxError when it is not intact."""
+        if not (str(rec["sid"]).startswith("S-1-15-2-") and str(rec["name"]).startswith("mshbox.")):
+            raise SandboxError("unexpected SID/name in journal %s" % rec["run_id"])
+        if not w.profile_exists(rec["name"], rec["sid"]):
+            raise SandboxError("kept container %s is gone" % rec["run_id"])
+        for g in rec["grants"]:
+            if not g.get("optional") and g["mask"] == MASK_RW and not (_exists(g["path"]) and w.has_ace(g["path"], rec["sid"])):
+                raise SandboxError("kept container %s lost its access to %s" % (rec["run_id"], g["path"]))
+        b = cls(w, journal, rw, ro, ro_opt)
+        b.run_id, b.name, b.sid, b.key = rec["run_id"], rec["name"], rec["sid"], key
+        b.grants, b.granted = list(rec["grants"]), list(rec["grants"])   # revoke is idempotent: an ACE that was never added is fine
+        b.warnings = list(rec.get("warnings") or [])
+        b.profile_created = b.journaled = True
+        b.folder = w.container_folder(b.sid)
+        b.temp = w.ensure_temp(b.folder)
+        b.owner_start = w.process_start(os.getpid())
+        b._write_journal()                             # keep_until is gone and the owner is this host: the keeper sees that and leaves
+        return b
+
     def close(self):
         """Idempotent teardown: kill what still runs, remove exactly the ACEs added, delete the profile, delete the journal."""
         with self.lock:
             if self.closed:
                 return
             self.closed, w, problems = True, self.w, []
-            for p in list(self.procs):
-                try:
-                    if p.job and not p._released:
-                        w.terminate_job(p.job)
-                except Exception:
-                    pass
+            self._kill_procs()
 
             def revoke(g):
                 try:
@@ -883,13 +975,94 @@ def _pool_key(journal, rw, ro, ro_opt):
     return (os.path.normcase(journal.dir), k(rw), k(ro), k(ro_opt))
 
 
-def close_all():
-    """Close every shared box (revoke ACEs, delete profiles). Hosts should call this when they exit; it also runs atexit."""
+def _key_json(key):
+    return json.dumps(key, sort_keys=True)
+
+
+def close_all(keep=None):
+    """Close every shared box (revoke ACEs, delete profiles). Hosts should call this when they exit; it also runs atexit.
+    keep (default KEEP_AFTER_EXIT): seconds to leave the boxes alive for a detached keeper, so the next host start reuses them (see Box.keep)."""
+    keep = KEEP_AFTER_EXIT if keep is None else keep
     with _POOL_LOCK:
         boxes = list(_POOL.values())
         _POOL.clear()
     for b in boxes:
+        if keep and b.keep(keep):
+            continue
         b.close()
+
+
+def _spawn_keeper(run_id, jdir):
+    args = [sys.executable, os.path.abspath(__file__), "keeper", "--run-id", run_id, "--journal", jdir]
+    flags = 0x00000008 | 0x00000200                    # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP: survives the host and its console
+    kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+    try:
+        return subprocess.Popen(args, creationflags=flags | 0x01000000, **kw)   # CREATE_BREAKAWAY_FROM_JOB: not killed with the host's job
+    except OSError:
+        return subprocess.Popen(args, creationflags=flags, **kw)                # the job forbids breakaway
+
+
+def _adopt(w, journal, key, rw, ro, ro_opt, now=None):
+    """A kept box of an earlier host (same rw/ro/ro_optional) that is still alive: take it over, or None."""
+    kj, now = _key_json(key), time.time() if now is None else now
+    for _path, rec in journal.read_all():
+        if rec.get("key") != kj or not rec.get("keep_until") or rec["keep_until"] < now + 2:
+            continue
+        if not w.process_alive(rec["owner_pid"], rec.get("owner_start")):
+            continue                                   # no keeper any more: cleanup() repairs it, we never trust it
+        rid = rec["run_id"]
+        if not journal.claim(rid):
+            continue
+        try:
+            fresh = journal.read_one(rid)              # re-read under the claim: the keeper may have won a moment ago
+            if fresh is None or fresh.get("key") != kj or not fresh.get("keep_until"):
+                continue
+            try:
+                return Box.adopt(w, journal, fresh, rw, ro, ro_opt, kj)
+            except Exception:
+                _repair(w, journal, fresh, lambda m: None)   # not intact: finish it off ourselves, the keeper is no longer needed
+        finally:
+            journal.unclaim(rid)
+    return None
+
+
+def keeper(run_id, journal=None, w=None, me=None, handoff_wait=10.0, poll=1.0, clock=time.time, sleep=time.sleep):
+    """Body of the detached keeper process: wait until the box's keep_until, then close it, unless a host adopted it meanwhile
+    (the record then names another owner) or it is gone. Returns what happened (used by the tests)."""
+    w, journal, me = w or win32(), journal or Journal(), me or os.getpid()
+    t0 = clock()
+    while True:                                        # the host first rewrites the record with OUR pid
+        rec = journal.read_one(run_id)
+        if rec is None:
+            return "gone"
+        if rec["owner_pid"] == me:
+            break
+        if not rec.get("keep_until"):
+            return "adopted"                           # a host took it before we even started
+        if clock() - t0 > handoff_wait:
+            return "no-handoff"                        # the host never handed over: cleanup() repairs it once the host is dead
+        sleep(0.1)
+    while True:
+        rec = journal.read_one(run_id)
+        if rec is None:
+            return "gone"
+        if rec["owner_pid"] != me or not rec.get("keep_until"):
+            return "adopted"
+        if clock() >= rec["keep_until"]:
+            break
+        sleep(poll)
+    if not journal.claim(run_id):
+        return "adopted"                               # a host is adopting it right now
+    try:
+        rec = journal.read_one(run_id)
+        if rec is None:
+            return "gone"
+        if rec["owner_pid"] != me or not rec.get("keep_until"):
+            return "adopted"
+        errs = _repair(w, journal, rec, lambda m: None)
+        return "failed" if errs else "closed"
+    finally:
+        journal.unclaim(run_id)
 
 
 def _pool_add(key, box):
@@ -944,7 +1117,17 @@ class SandboxProcess:
                 box = None
             try:
                 if box is None:
+                    try:
+                        box = _adopt(self.w, self.journal, key, rw, ro, ro_opt)   # kept alive by an earlier host: no new profile, no ACL walk
+                    except Exception:
+                        box = None
+                    if box is not None:
+                        self.box = box
+                        box.extend(exe_dir, cwd)
+                        _pool_add(key, box)
+                        return
                     box = self.box = Box(self.w, self.journal, rw, ro, ro_opt)
+                    box.key = _key_json(key)
                     box.open(exe_dir, cwd)
                     _pool_add(key, box)
                 else:
@@ -1086,6 +1269,28 @@ def run(argv, cwd, rw=(), ro=(), net=False, timeout=None, **kw):
     return launch(argv, cwd, rw=rw, ro=ro, net=net, timeout=timeout, **kw)
 
 
+def _repair(w, journal, rec, log):
+    """Remove the ACEs and the profile named by one journal record and drop the record. Returns the list of problems (empty = repaired)."""
+    rid = rec["run_id"]
+    errs = []
+    for g in rec["grants"]:
+        if _exists(g["path"]):
+            try:
+                w.remove_aces(g["path"], rec["sid"])
+            except SandboxError as e:
+                errs.append(str(e))
+    try:
+        w.delete_profile(rec["name"])
+    except SandboxError as e:
+        errs.append(str(e))
+    if errs:
+        log("could not fully repair %s: %s" % (rid, "; ".join(errs)))
+    else:
+        journal.remove(rid)
+        log("repaired %s" % rid)
+    return errs
+
+
 def cleanup(journal=None, w=None, log=print):
     """Repair leftovers of DEAD runs (owner pid gone). Returns (repaired, skipped_alive, failed)."""
     w, journal = w or win32(), journal or Journal()
@@ -1100,25 +1305,20 @@ def cleanup(journal=None, w=None, log=print):
             skipped += 1
             log("skip %s: owner pid %s is still running" % (rid, rec["owner_pid"]))
             continue
-        errs = []
-        for g in rec["grants"]:
-            if _exists(g["path"]):
-                try:
-                    w.remove_aces(g["path"], rec["sid"])
-                except SandboxError as e:
-                    errs.append(str(e))
-        try:
-            w.delete_profile(rec["name"])
-        except SandboxError as e:
-            errs.append(str(e))
-        if errs:
+        if _repair(w, journal, rec, log):
             failed += 1
-            log("could not fully repair %s: %s" % (rid, "; ".join(errs)))
         else:
-            journal.remove(rid)
             done += 1
-            log("repaired %s" % rid)
     return done, skipped, failed
+
+
+def warm(cwd, rw, ro=(), ro_optional=(), journal=None):
+    """Open (or adopt a kept) shared container NOW, with exactly the arguments the first launch(..., reuse=True) will use, so that command
+    does not pay for it. A command that starts meanwhile waits for this to finish (same lock) and then reuses the box. Raises SandboxError."""
+    p = SandboxProcess(win32(), journal or Journal(), [], shared=True)
+    exe_dir = ntpath.dirname(os.environ.get("COMSPEC") or r"C:\Windows\System32\cmd.exe")
+    p._get_box(exe_dir, norm_path(cwd), rw, ro, ro_optional)
+    return p.box
 
 
 _RUNTIME_SKIP = {"test", "tests", "idlelib", "site-packages", "turtledemo", "tkinter", "ensurepip", "lib2to3",
@@ -1358,6 +1558,9 @@ def build_parser():
     sub.add_parser("check", help="1-second health check: can a container be created and removed here? (exit 0 = yes)")
     sub.add_parser("selftest", help="run the built-in checklist")
     sub.add_parser("cleanup", help="repair leftovers of crashed runs")
+    k = sub.add_parser("keeper", help="(internal) close a kept container after its keep time, unless a host adopts it")
+    k.add_argument("--run-id", required=True)
+    k.add_argument("--journal", metavar="DIR")
     return p
 
 
@@ -1468,6 +1671,13 @@ def main(argv=None):
         return selftest()
     if ns.cmd == "check":
         return check()
+    if ns.cmd == "keeper":
+        try:
+            keeper(ns.run_id, Journal(ns.journal) if ns.journal else None)
+        except SandboxError as e:
+            sys.stderr.write("mshbox: %s\n" % e)
+            return EXIT_SETUP
+        return 0
     try:
         done, skipped, failed = cleanup()
     except SandboxError as e:
