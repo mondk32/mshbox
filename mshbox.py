@@ -777,13 +777,25 @@ def _each(w, fn, items, stop):
     calls are slow and independent); strictly in order otherwise. stop=True: sequential mode stops at the first error."""
     errs = []
     if len(items) > 1 and getattr(w, "parallel_ok", False):
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=min(4, len(items))) as ex:
-            for fut in [ex.submit(fn, i) for i in items]:
+        q, lock = collections.deque(items), threading.Lock()
+
+        def worker():
+            while True:
+                with lock:
+                    if not q:
+                        return
+                    i = q.popleft()
                 try:
-                    fut.result()
+                    fn(i)
                 except Exception as e:
-                    errs.append(e)
+                    with lock:
+                        errs.append(e)
+        # daemon threads, not a ThreadPoolExecutor: the interpreter joins an executor's workers at exit, so /exit waited for every ACL call
+        ts = [threading.Thread(target=worker, daemon=True, name="mshbox-acl") for _ in range(min(4, len(items)))]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
         return errs
     for i in items:
         try:
@@ -835,11 +847,15 @@ class Box:
 
     def _grant(self, grants):
         w = self.w
+        if self.closed:
+            raise SandboxError("sandbox session is closed")
         par = len(grants) > 1 and getattr(w, "parallel_ok", False)
         if par:
             self.granted.extend(grants)                # recorded first: revoke is idempotent, a half-done add is not
 
         def add(g):
+            if self.closed:
+                raise SandboxError("sandbox session is closed")
             if not par:
                 self.granted.append(g)                 # sequential: recorded right before its own add, so none is revoked unattempted
             try:
@@ -968,6 +984,7 @@ class Box:
 
 
 _POOL, _POOL_LOCK, _POOL_MAX, _POOL_HOOKED = collections.OrderedDict(), threading.RLock(), 3, []
+_OPENING = set()   # boxes whose open() (the slow ACL walk) is still running, e.g. the start-up warm-up
 
 
 def _pool_key(journal, rw, ro, ro_opt):
@@ -983,11 +1000,19 @@ def close_all(keep=None):
     """Close every shared box (revoke ACEs, delete profiles). Hosts should call this when they exit; it also runs atexit.
     keep (default KEEP_AFTER_EXIT): seconds to leave the boxes alive for a detached keeper, so the next host start reuses them (see Box.keep)."""
     keep = KEEP_AFTER_EXIT if keep is None else keep
-    with _POOL_LOCK:
-        boxes = list(_POOL.values())
-        _POOL.clear()
+    got = _POOL_LOCK.acquire(timeout=0.3)              # a box still opening holds this lock for as long as its ACL walk takes: never wait for that at exit
+    try:
+        opening = list(_OPENING)
+        boxes = list(_POOL.values()) + [b for b in opening if b not in _POOL.values()]
+        if got:
+            _POOL.clear()
+    finally:
+        if got:
+            _POOL_LOCK.release()
     for b in boxes:
-        if keep and b.keep(keep):
+        busy = b in opening                            # its walk keeps running in the background; the keeper undoes everything shortly after this process is gone
+        n = max(keep, 5) if busy else keep
+        if n and b.keep(n):
             continue
         b.close()
 
@@ -1128,7 +1153,11 @@ class SandboxProcess:
                         return
                     box = self.box = Box(self.w, self.journal, rw, ro, ro_opt)
                     box.key = _key_json(key)
-                    box.open(exe_dir, cwd)
+                    _OPENING.add(box)
+                    try:
+                        box.open(exe_dir, cwd)
+                    finally:
+                        _OPENING.discard(box)
                     _pool_add(key, box)
                 else:
                     self.box = box
